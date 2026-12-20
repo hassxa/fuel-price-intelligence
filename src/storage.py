@@ -1,7 +1,8 @@
 import os
+import json
 import configparser
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime
 
 import boto3
 
@@ -27,13 +28,16 @@ def upload_to_s3(json_content: bytes) -> str:
 
     s3 = boto3.client("s3", region_name=region)
 
-    now = datetime.now(timezone.utc)
+    data = json.loads(json_content)
+    data_date = datetime.strptime(
+        data["Fecha"], "%d/%m/%Y %H:%M:%S"
+    )
 
-    year = now.strftime("%Y")
-    month = now.strftime("%m")
-    day = now.strftime("%d")
+    year = data_date.strftime("%Y")
+    month = data_date.strftime("%m")
+    day = data_date.strftime("%d")
 
-    filename = f"prices_{now.strftime('%Y%m%d_%H%M%S_%f')}.json"
+    filename = f"prices_{data_date.strftime('%Y%m%d')}.json"
 
     s3_key = (
         f"bronze/gas-stations/"
