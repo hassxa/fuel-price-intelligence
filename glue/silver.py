@@ -1,0 +1,313 @@
+import os
+import sys
+import configparser
+from pathlib import Path
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+
+# --------------------------------------------------
+# 1. Environment and Spark session
+# --------------------------------------------------
+
+is_glue = "--JOB_NAME" in sys.argv
+
+if is_glue:
+    # AWS Glue provides Spark and IAM credentials
+    spark = SparkSession.builder.appName("FuelPriceSilver").getOrCreate()
+
+else:
+    # Local Windows environment
+    spark = (
+        SparkSession.builder
+        .appName("FuelPriceSilver")
+        .master("local[*]")
+        .config(
+            "spark.jars.packages",
+            "org.apache.hadoop:hadoop-aws:3.4.2"
+        )
+        .config(
+            "spark.hadoop.fs.s3a.aws.credentials.provider",
+            "software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider"
+        )
+        .getOrCreate()
+    )
+
+try:
+    # --------------------------------------------------
+    # 2. Configuration
+    # --------------------------------------------------
+
+    if is_glue:
+        from awsglue.utils import getResolvedOptions
+
+        args = getResolvedOptions(
+            sys.argv,
+            ["S3_BUCKET", "PREFIX"]
+        )
+
+        bucket_name = args["S3_BUCKET"]
+        prefix = args["PREFIX"]
+        protocol = "s3"
+
+    else:
+        config = configparser.ConfigParser()
+
+        config_path = (
+            Path(__file__).resolve().parents[1]
+            / "resources"
+            / "application.conf"
+        )
+
+        if not config.read(config_path, encoding="utf-8"):
+            raise FileNotFoundError(f"Config not found: {config_path}")
+
+        bucket_name = os.getenv(
+            "S3_BUCKET", config["AWS"]["bucket"]
+        )
+        prefix = os.getenv(
+            "PREFIX", config["S3"]["prefix"]
+        )
+        protocol = "s3a"
+
+    prefix = prefix.strip("/")
+
+    # --------------------------------------------------
+    # 3. Read Bronze JSON
+    # --------------------------------------------------
+
+    yesterday = (
+        datetime.now(ZoneInfo("Europe/Madrid"))
+        - timedelta(days=1)
+    )
+
+    year = yesterday.strftime("%Y")
+    month = yesterday.strftime("%m")
+    day = yesterday.strftime("%d")
+
+    filename = f"prices_{yesterday.strftime('%Y%m%d')}.json"
+
+    bronze_path = (
+        f"{protocol}://{bucket_name}/{prefix}/"
+        f"year={year}/month={month}/day={day}/{filename}"
+    )
+
+    print(f"Reading Bronze: {bronze_path}")
+
+    df_raw = (
+        spark.read
+        .option("multiLine", True)
+        .json(bronze_path)
+    )
+
+    df_stations = df_raw.select(
+        F.col("Fecha"),
+        F.explode("ListaEESSPrecio").alias("station")
+    )
+
+    # --------------------------------------------------
+    # 4. Select and rename columns
+    # --------------------------------------------------
+
+    df = df_stations.select(
+        F.col("Fecha").alias("data_date"),
+
+        F.col("station.IDEESS").alias("station_id"),
+        F.col("station.`Rótulo`").alias("brand"),
+
+        F.col("station.`Dirección`").alias("address"),
+        F.col("station.Municipio").alias("municipality"),
+        F.col("station.Provincia").alias("province"),
+        F.col("station.Localidad").alias("locality"),
+        F.col("station.`C.P.`").alias("postal_code"),
+        F.col("station.Latitud").alias("latitude"),
+        F.col("station.`Longitud (WGS84)`").alias("longitude"),
+
+        F.col("station.Horario").alias("opening_hours"),
+        F.col("station.`Tipo Venta`").alias("sale_type"),
+
+        F.col("station.`Precio Gasolina 95 E5`").alias("gasoline_95_e5"),
+        F.col("station.`Precio Gasolina 95 E5 Premium`").alias("gasoline_95_e5_premium"),
+        F.col("station.`Precio Gasolina 95 E10`").alias("gasoline_95_e10"),
+        F.col("station.`Precio Gasolina 95 E25`").alias("gasoline_95_e25"),
+        F.col("station.`Precio Gasolina 95 E85`").alias("gasoline_95_e85"),
+        F.col("station.`Precio Gasolina 98 E5`").alias("gasoline_98_e5"),
+        F.col("station.`Precio Gasolina 98 E10`").alias("gasoline_98_e10"),
+        F.col("station.`Precio Gasoleo A`").alias("diesel_a"),
+        F.col("station.`Precio Gasoleo B`").alias("diesel_b"),
+        F.col("station.`Precio Gasoleo Premium`").alias("diesel_premium"),
+        F.col("station.`Precio Gases licuados del petróleo`").alias("lpg"),
+        F.col("station.`Precio Gas Natural Comprimido`").alias("cng"),
+        F.col("station.`Precio Gas Natural Licuado`").alias("lng"),
+        F.col("station.`Precio Biogas Natural Comprimido`").alias("bio_cng"),
+        F.col("station.`Precio Biogas Natural Licuado`").alias("bio_lng"),
+        F.col("station.`Precio Biodiesel`").alias("biodiesel"),
+        F.col("station.`Precio Bioetanol`").alias("bioethanol"),
+        F.col("station.`Precio Diésel Renovable`").alias("renewable_diesel"),
+        F.col("station.`Precio Gasolina Renovable`").alias("renewable_gasoline"),
+        F.col("station.`Precio Adblue`").alias("adblue"),
+        F.col("station.`Precio Hidrogeno`").alias("hydrogen"),
+        F.col("station.`Precio Amoniaco`").alias("ammonia"),
+        F.col("station.`Precio Metanol`").alias("methanol")
+    )
+
+    # --------------------------------------------------
+    # 5. Convert data types
+    # --------------------------------------------------
+
+    df = df.withColumn(
+        "data_date",
+        F.try_to_timestamp(
+            F.col("data_date"),
+            F.lit("dd/MM/yyyy H:mm:ss")
+        ).cast("date")
+    )
+
+    # Convert coordinates
+    for column_name in ["latitude", "longitude"]:
+        df = df.withColumn(
+            column_name,
+            F.expr(
+                f"try_cast(replace(`{column_name}`, ',', '.') as double)"
+            )
+        )
+
+    fuel_columns = [
+        "gasoline_95_e5", "gasoline_95_e5_premium",
+        "gasoline_95_e10", "gasoline_95_e25", "gasoline_95_e85",
+        "gasoline_98_e5", "gasoline_98_e10",
+        "diesel_a", "diesel_b", "diesel_premium",
+        "lpg", "cng", "lng", "bio_cng", "bio_lng",
+        "biodiesel", "bioethanol",
+        "renewable_diesel", "renewable_gasoline",
+        "adblue", "hydrogen", "ammonia", "methanol"
+    ]
+
+    # Convert fuel prices
+    for column_name in fuel_columns:
+        df = df.withColumn(
+            column_name,
+            F.expr(
+                f"try_cast(replace(`{column_name}`, ',', '.') "
+                f"as decimal(6,3))"
+            )
+        )
+
+    # --------------------------------------------------
+    # 6. Clean invalid data
+    # --------------------------------------------------
+
+    # Invalid fuel prices become null
+    for column_name in fuel_columns:
+        df = df.withColumn(
+            column_name,
+            F.when(
+                F.col(column_name) > 0,
+                F.col(column_name)
+            )
+        )
+
+    # Invalid coordinates become null
+    df = (
+        df
+        .withColumn(
+            "latitude",
+            F.when(
+                F.col("latitude").between(-90, 90),
+                F.col("latitude")
+            )
+        )
+        .withColumn(
+            "longitude",
+            F.when(
+                F.col("longitude").between(-180, 180),
+                F.col("longitude")
+            )
+        )
+    )
+
+    # Remove invalid and duplicate stations
+    df_silver = (
+        df
+        .filter(F.col("data_date").isNotNull())
+        .filter(
+            F.col("station_id").isNotNull()
+            & (F.trim(F.col("station_id")) != "")
+        )
+        .dropDuplicates(["data_date", "station_id"])
+    )
+
+    # --------------------------------------------------
+    # 7. Validate Silver
+    # --------------------------------------------------
+
+    bronze_count = df_stations.count()
+    silver_count = df_silver.count()
+
+    quality = df_silver.agg(
+        F.sum(
+            F.when(
+                F.col("gasoline_95_e5").isNull(), 1
+            ).otherwise(0)
+        ).alias("missing_gasoline_95"),
+
+        F.sum(
+            F.when(
+                F.col("diesel_a").isNull(), 1
+            ).otherwise(0)
+        ).alias("missing_diesel_a"),
+
+        F.sum(
+            F.when(
+                F.col("latitude").isNull()
+                | F.col("longitude").isNull(),
+                1
+            ).otherwise(0)
+        ).alias("missing_coordinates"),
+
+        F.min("data_date").alias("min_date"),
+        F.max("data_date").alias("max_date")
+    ).first()
+
+    print("\n--- SILVER VALIDATION ---")
+    print(f"Bronze stations: {bronze_count}")
+    print(f"Silver stations: {silver_count}")
+    print(f"Discarded or duplicate stations: {bronze_count - silver_count}")
+    print(f"Missing gasoline 95 prices: {quality['missing_gasoline_95']}")
+    print(f"Missing diesel A prices: {quality['missing_diesel_a']}")
+    print(f"Missing coordinates: {quality['missing_coordinates']}")
+
+    # Stop if the file contains an unexpected date
+    expected_date = yesterday.date()
+
+    if (
+        silver_count == 0
+        or quality["min_date"] != expected_date
+        or quality["max_date"] != expected_date
+    ):
+        raise ValueError(
+            f"Unexpected data date. Expected: {expected_date}"
+        )
+
+    # --------------------------------------------------
+    # 8. Write Silver Parquet to S3
+    # --------------------------------------------------
+
+    output_path = (
+        f"{protocol}://{bucket_name}/silver/gas-stations/"
+        f"year={year}/month={month}/day={day}/"
+    )
+
+    (
+        df_silver.write
+        .mode("overwrite")
+        .parquet(output_path)
+    )
+
+    print(f"Silver saved successfully: {output_path}")
+
+finally:
+    spark.stop()

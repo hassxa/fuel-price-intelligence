@@ -225,3 +225,7 @@ __marimo__/
 # Local datasets
 data/raw/
 data/processed/
+
+# AWS Lambda deployment
+lambda_package/
+lambda.zip
