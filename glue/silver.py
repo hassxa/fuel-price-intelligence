@@ -18,7 +18,11 @@ is_glue = "--JOB_NAME" in sys.argv
 
 if is_glue:
     # AWS Glue provides Spark and IAM credentials
-    spark = SparkSession.builder.appName("FuelPriceSilver").getOrCreate()
+    spark = (
+        SparkSession.builder
+        .appName("FuelPriceSilver")
+        .getOrCreate()
+    )
 
 else:
     # Local Windows environment
@@ -37,6 +41,7 @@ else:
         .getOrCreate()
     )
 
+
 try:
     # --------------------------------------------------
     # 2. Configuration
@@ -53,11 +58,13 @@ try:
             "SILVER_PREFIX"
         ]
 
-        # Optional processing date for historical executions
         if "--PROCESSING_DATE" in sys.argv:
             required_args.append("PROCESSING_DATE")
 
-        args = getResolvedOptions(sys.argv, required_args)
+        args = getResolvedOptions(
+            sys.argv,
+            required_args
+        )
 
         bucket_name = args["S3_BUCKET"]
         bronze_prefix = args["BRONZE_PREFIX"]
@@ -82,13 +89,18 @@ try:
             )
 
         bucket_name = os.getenv(
-            "S3_BUCKET", config["AWS"]["bucket"]
+            "S3_BUCKET",
+            config["AWS"]["bucket"]
         )
+
         bronze_prefix = os.getenv(
-            "BRONZE_PREFIX", config["S3"]["bronze_prefix"]
+            "BRONZE_PREFIX",
+            config["S3"]["bronze_prefix"]
         )
+
         silver_prefix = os.getenv(
-            "SILVER_PREFIX", config["S3"]["silver_prefix"]
+            "SILVER_PREFIX",
+            config["S3"]["silver_prefix"]
         )
 
         parser = argparse.ArgumentParser(
@@ -195,9 +207,11 @@ try:
         F.col("station.`Precio Gasolina 95 E85`").alias("gasoline_95_e85"),
         F.col("station.`Precio Gasolina 98 E5`").alias("gasoline_98_e5"),
         F.col("station.`Precio Gasolina 98 E10`").alias("gasoline_98_e10"),
+
         F.col("station.`Precio Gasoleo A`").alias("diesel_a"),
         F.col("station.`Precio Gasoleo B`").alias("diesel_b"),
         F.col("station.`Precio Gasoleo Premium`").alias("diesel_premium"),
+
         F.col("station.`Precio Gases licuados del petróleo`").alias("lpg"),
         F.col("station.`Precio Gas Natural Comprimido`").alias("cng"),
         F.col("station.`Precio Gas Natural Licuado`").alias("lng"),
@@ -214,7 +228,52 @@ try:
     )
 
     # --------------------------------------------------
-    # 6. Convert data types
+    # 6. Normalize text columns
+    # --------------------------------------------------
+
+    text_columns = [
+        "station_id",
+        "brand",
+        "address",
+        "municipality",
+        "province",
+        "locality",
+        "postal_code",
+        "opening_hours",
+        "sale_type"
+    ]
+
+    for column_name in text_columns:
+
+        cleaned_value = F.trim(
+            F.regexp_replace(
+                F.col(column_name),
+                r"[\s\u00A0]+",
+                " "
+            )
+        )
+
+        df = df.withColumn(
+            column_name,
+            F.when(
+                cleaned_value == "",
+                F.lit(None)
+            ).otherwise(cleaned_value)
+        )
+
+    # Standardize geographic fields to uppercase for consistent grouping
+    geographic_columns = ["province", "municipality", "locality"]
+
+    for column_name in geographic_columns:
+        df = df.withColumn(
+            column_name,
+            F.upper(F.col(column_name))
+        )
+
+    print("Text columns normalized successfully")
+
+    # --------------------------------------------------
+    # 7. Convert data types
     # --------------------------------------------------
 
     df = df.withColumn(
@@ -227,40 +286,61 @@ try:
 
     # Convert coordinates
     for column_name in ["latitude", "longitude"]:
+
         df = df.withColumn(
             column_name,
             F.expr(
-                f"try_cast(replace(`{column_name}`, ',', '.') as double)"
+                f"try_cast("
+                f"replace(trim(`{column_name}`), ',', '.') "
+                f"as double)"
             )
         )
 
     fuel_columns = [
-        "gasoline_95_e5", "gasoline_95_e5_premium",
-        "gasoline_95_e10", "gasoline_95_e25", "gasoline_95_e85",
-        "gasoline_98_e5", "gasoline_98_e10",
-        "diesel_a", "diesel_b", "diesel_premium",
-        "lpg", "cng", "lng", "bio_cng", "bio_lng",
-        "biodiesel", "bioethanol",
-        "renewable_diesel", "renewable_gasoline",
-        "adblue", "hydrogen", "ammonia", "methanol"
+        "gasoline_95_e5",
+        "gasoline_95_e5_premium",
+        "gasoline_95_e10",
+        "gasoline_95_e25",
+        "gasoline_95_e85",
+        "gasoline_98_e5",
+        "gasoline_98_e10",
+        "diesel_a",
+        "diesel_b",
+        "diesel_premium",
+        "lpg",
+        "cng",
+        "lng",
+        "bio_cng",
+        "bio_lng",
+        "biodiesel",
+        "bioethanol",
+        "renewable_diesel",
+        "renewable_gasoline",
+        "adblue",
+        "hydrogen",
+        "ammonia",
+        "methanol"
     ]
 
     # Convert fuel prices
     for column_name in fuel_columns:
+
         df = df.withColumn(
             column_name,
             F.expr(
-                f"try_cast(replace(`{column_name}`, ',', '.') "
+                f"try_cast("
+                f"replace(trim(`{column_name}`), ',', '.') "
                 f"as decimal(6,3))"
             )
         )
 
     # --------------------------------------------------
-    # 7. Clean invalid data
+    # 8. Clean invalid data
     # --------------------------------------------------
 
     # Invalid fuel prices become null
     for column_name in fuel_columns:
+
         df = df.withColumn(
             column_name,
             F.when(
@@ -292,15 +372,12 @@ try:
     df_silver = (
         df
         .filter(F.col("data_date").isNotNull())
-        .filter(
-            F.col("station_id").isNotNull()
-            & (F.trim(F.col("station_id")) != "")
-        )
+        .filter(F.col("station_id").isNotNull())
         .dropDuplicates(["data_date", "station_id"])
     )
 
     # --------------------------------------------------
-    # 8. Validate Silver
+    # 9. Validate Silver
     # --------------------------------------------------
 
     bronze_count = df_stations.count()
@@ -309,13 +386,15 @@ try:
     quality = df_silver.agg(
         F.sum(
             F.when(
-                F.col("gasoline_95_e5").isNull(), 1
+                F.col("gasoline_95_e5").isNull(),
+                1
             ).otherwise(0)
         ).alias("missing_gasoline_95"),
 
         F.sum(
             F.when(
-                F.col("diesel_a").isNull(), 1
+                F.col("diesel_a").isNull(),
+                1
             ).otherwise(0)
         ).alias("missing_diesel_a"),
 
@@ -334,18 +413,22 @@ try:
     print("\n--- SILVER VALIDATION ---")
     print(f"Bronze stations: {bronze_count}")
     print(f"Silver stations: {silver_count}")
+
     print(
         f"Discarded or duplicate stations: "
         f"{bronze_count - silver_count}"
     )
+
     print(
         f"Missing gasoline 95 prices: "
         f"{quality['missing_gasoline_95']}"
     )
+
     print(
         f"Missing diesel A prices: "
         f"{quality['missing_diesel_a']}"
     )
+
     print(
         f"Missing coordinates: "
         f"{quality['missing_coordinates']}"
@@ -362,7 +445,7 @@ try:
         )
 
     # --------------------------------------------------
-    # 9. Write Silver Parquet to S3
+    # 10. Write Silver Parquet to S3
     # --------------------------------------------------
 
     output_path = (
