@@ -1,8 +1,9 @@
 import os
 import sys
+import argparse
 import configparser
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from zoneinfo import ZoneInfo
 
 from pyspark.sql import SparkSession
@@ -41,17 +42,29 @@ try:
     # 2. Configuration
     # --------------------------------------------------
 
+    processing_date_arg = None
+
     if is_glue:
         from awsglue.utils import getResolvedOptions
 
-        args = getResolvedOptions(
-            sys.argv,
-            ["S3_BUCKET", "BRONZE_PREFIX", "SILVER_PREFIX"]
-        )
+        required_args = [
+            "S3_BUCKET",
+            "BRONZE_PREFIX",
+            "SILVER_PREFIX"
+        ]
+
+        # Optional processing date for historical executions
+        if "--PROCESSING_DATE" in sys.argv:
+            required_args.append("PROCESSING_DATE")
+
+        args = getResolvedOptions(sys.argv, required_args)
 
         bucket_name = args["S3_BUCKET"]
         bronze_prefix = args["BRONZE_PREFIX"]
         silver_prefix = args["SILVER_PREFIX"]
+
+        processing_date_arg = args.get("PROCESSING_DATE")
+
         protocol = "s3"
 
     else:
@@ -64,7 +77,9 @@ try:
         )
 
         if not config.read(config_path, encoding="utf-8"):
-            raise FileNotFoundError(f"Config not found: {config_path}")
+            raise FileNotFoundError(
+                f"Config not found: {config_path}"
+            )
 
         bucket_name = os.getenv(
             "S3_BUCKET", config["AWS"]["bucket"]
@@ -75,25 +90,64 @@ try:
         silver_prefix = os.getenv(
             "SILVER_PREFIX", config["S3"]["silver_prefix"]
         )
+
+        parser = argparse.ArgumentParser(
+            description="Process Bronze data into Silver"
+        )
+
+        parser.add_argument(
+            "--date",
+            type=date.fromisoformat,
+            default=None,
+            help="Processing date in YYYY-MM-DD format"
+        )
+
+        local_args = parser.parse_args()
+        processing_date_arg = local_args.date
+
         protocol = "s3a"
 
     bronze_prefix = bronze_prefix.strip("/")
     silver_prefix = silver_prefix.strip("/")
 
     # --------------------------------------------------
-    # 3. Read Bronze JSON
+    # 3. Determine processing date
     # --------------------------------------------------
 
     yesterday = (
         datetime.now(ZoneInfo("Europe/Madrid"))
         - timedelta(days=1)
+    ).date()
+
+    if processing_date_arg is None:
+        processing_date = yesterday
+
+    elif isinstance(processing_date_arg, date):
+        processing_date = processing_date_arg
+
+    else:
+        processing_date = date.fromisoformat(
+            processing_date_arg
+        )
+
+    if processing_date > yesterday:
+        raise ValueError(
+            "Processing date cannot be later than yesterday"
+        )
+
+    year = processing_date.strftime("%Y")
+    month = processing_date.strftime("%m")
+    day = processing_date.strftime("%d")
+
+    print(f"Processing Silver date: {processing_date}")
+
+    # --------------------------------------------------
+    # 4. Read Bronze JSON
+    # --------------------------------------------------
+
+    filename = (
+        f"prices_{processing_date.strftime('%Y%m%d')}.json"
     )
-
-    year = yesterday.strftime("%Y")
-    month = yesterday.strftime("%m")
-    day = yesterday.strftime("%d")
-
-    filename = f"prices_{yesterday.strftime('%Y%m%d')}.json"
 
     bronze_path = (
         f"{protocol}://{bucket_name}/{bronze_prefix}/"
@@ -114,7 +168,7 @@ try:
     )
 
     # --------------------------------------------------
-    # 4. Select and rename columns
+    # 5. Select and rename columns
     # --------------------------------------------------
 
     df = df_stations.select(
@@ -160,7 +214,7 @@ try:
     )
 
     # --------------------------------------------------
-    # 5. Convert data types
+    # 6. Convert data types
     # --------------------------------------------------
 
     df = df.withColumn(
@@ -202,7 +256,7 @@ try:
         )
 
     # --------------------------------------------------
-    # 6. Clean invalid data
+    # 7. Clean invalid data
     # --------------------------------------------------
 
     # Invalid fuel prices become null
@@ -246,7 +300,7 @@ try:
     )
 
     # --------------------------------------------------
-    # 7. Validate Silver
+    # 8. Validate Silver
     # --------------------------------------------------
 
     bronze_count = df_stations.count()
@@ -280,25 +334,35 @@ try:
     print("\n--- SILVER VALIDATION ---")
     print(f"Bronze stations: {bronze_count}")
     print(f"Silver stations: {silver_count}")
-    print(f"Discarded or duplicate stations: {bronze_count - silver_count}")
-    print(f"Missing gasoline 95 prices: {quality['missing_gasoline_95']}")
-    print(f"Missing diesel A prices: {quality['missing_diesel_a']}")
-    print(f"Missing coordinates: {quality['missing_coordinates']}")
+    print(
+        f"Discarded or duplicate stations: "
+        f"{bronze_count - silver_count}"
+    )
+    print(
+        f"Missing gasoline 95 prices: "
+        f"{quality['missing_gasoline_95']}"
+    )
+    print(
+        f"Missing diesel A prices: "
+        f"{quality['missing_diesel_a']}"
+    )
+    print(
+        f"Missing coordinates: "
+        f"{quality['missing_coordinates']}"
+    )
 
-    # Stop if the file contains an unexpected date
-    expected_date = yesterday.date()
-
+    # Validate that all records belong to the requested date
     if (
         silver_count == 0
-        or quality["min_date"] != expected_date
-        or quality["max_date"] != expected_date
+        or quality["min_date"] != processing_date
+        or quality["max_date"] != processing_date
     ):
         raise ValueError(
-            f"Unexpected data date. Expected: {expected_date}"
+            f"Unexpected data date. Expected: {processing_date}"
         )
 
     # --------------------------------------------------
-    # 8. Write Silver Parquet to S3
+    # 9. Write Silver Parquet to S3
     # --------------------------------------------------
 
     output_path = (
