@@ -46,11 +46,12 @@ try:
 
         args = getResolvedOptions(
             sys.argv,
-            ["S3_BUCKET", "PREFIX"]
+            ["S3_BUCKET", "BRONZE_PREFIX", "SILVER_PREFIX"]
         )
 
         bucket_name = args["S3_BUCKET"]
-        prefix = args["PREFIX"]
+        bronze_prefix = args["BRONZE_PREFIX"]
+        silver_prefix = args["SILVER_PREFIX"]
         protocol = "s3"
 
     else:
@@ -68,12 +69,16 @@ try:
         bucket_name = os.getenv(
             "S3_BUCKET", config["AWS"]["bucket"]
         )
-        prefix = os.getenv(
-            "PREFIX", config["S3"]["prefix"]
+        bronze_prefix = os.getenv(
+            "BRONZE_PREFIX", config["S3"]["bronze_prefix"]
+        )
+        silver_prefix = os.getenv(
+            "SILVER_PREFIX", config["S3"]["silver_prefix"]
         )
         protocol = "s3a"
 
-    prefix = prefix.strip("/")
+    bronze_prefix = bronze_prefix.strip("/")
+    silver_prefix = silver_prefix.strip("/")
 
     # --------------------------------------------------
     # 3. Read Bronze JSON
@@ -91,7 +96,7 @@ try:
     filename = f"prices_{yesterday.strftime('%Y%m%d')}.json"
 
     bronze_path = (
-        f"{protocol}://{bucket_name}/{prefix}/"
+        f"{protocol}://{bucket_name}/{bronze_prefix}/"
         f"year={year}/month={month}/day={day}/{filename}"
     )
 
@@ -297,7 +302,7 @@ try:
     # --------------------------------------------------
 
     output_path = (
-        f"{protocol}://{bucket_name}/silver/gas-stations/"
+        f"{protocol}://{bucket_name}/{silver_prefix}/"
         f"year={year}/month={month}/day={day}/"
     )
 
